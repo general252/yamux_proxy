@@ -100,6 +100,44 @@ static void test_yamux_codec(void) {
   CHECK(!yp_ym_should_update_window(1024, 262144));
   CHECK(yp_ym_should_update_window(131072, 262144));
   CHECK(yp_ym_should_update_window(2, 4));
+
+  // 标量帧的头部取值必须完整保留：WINDOW_UPDATE 的增量就是流控信用，
+  // 一旦被截断或清零，对端发送窗口永远补不回来。
+  {
+    uint8_t frame[32];
+    size_t n = yp_ym_frame_build(frame, sizeof(frame), YP_YM_WINDOW_UPDATE, 0,
+                                 7, NULL, 200000);
+    CHECK_EQ_INT(n, YP_YM_HDR_LEN);
+    CHECK(yp_ym_decode(frame, &h));
+    CHECK_EQ_INT(h.type, YP_YM_WINDOW_UPDATE);
+    CHECK_EQ_INT(h.stream_id, 7);
+    CHECK_EQ_INT(h.length, 200000);
+
+    n = yp_ym_frame_build(frame, sizeof(frame), YP_YM_PING, YP_YM_SYN, 0, NULL,
+                          12345);
+    CHECK_EQ_INT(n, YP_YM_HDR_LEN);
+    CHECK(yp_ym_decode(frame, &h));
+    CHECK_EQ_INT(h.flags, YP_YM_SYN);
+    CHECK_EQ_INT(h.length, 12345);
+
+    n = yp_ym_frame_build(frame, sizeof(frame), YP_YM_GOAWAY, 0, 0, NULL,
+                          YP_GOAWAY_PROTO);
+    CHECK_EQ_INT(n, YP_YM_HDR_LEN);
+    CHECK(yp_ym_decode(frame, &h));
+    CHECK_EQ_INT(h.length, YP_GOAWAY_PROTO);
+
+    // 只有 DATA 帧复制负载。
+    n = yp_ym_frame_build(frame, sizeof(frame), YP_YM_DATA, 0, 3, payload, 4);
+    CHECK_EQ_INT(n, YP_YM_HDR_LEN + 4);
+    CHECK(yp_ym_decode(frame, &h));
+    CHECK_EQ_INT(h.length, 4);
+    CHECK(memcmp(frame + YP_YM_HDR_LEN, payload, 4) == 0);
+
+    // 缓冲区不足时必须拒绝构帧。
+    CHECK_EQ_INT(yp_ym_frame_build(frame, YP_YM_HDR_LEN + 3, YP_YM_DATA, 0, 3,
+                                   payload, 4),
+                 0);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +162,10 @@ static void test_connect_parser(void) {
                0);
   CHECK_EQ_INT(yp_parse_connect((const uint8_t *) "CONN", 4, 1024, host,
                                 sizeof(host), &port, &line_len),
+               0);
+  // 零字节（head 缓冲尚未分配）表示“还没有任何字节”。
+  CHECK_EQ_INT(yp_parse_connect(NULL, 0, 1024, host, sizeof(host), &port,
+                                &line_len),
                0);
 
   // 错误的动词 / 协议方案。

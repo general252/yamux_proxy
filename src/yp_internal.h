@@ -65,6 +65,12 @@ void yp_ym_encode(uint8_t out[YP_YM_HDR_LEN], uint8_t type, uint16_t flags,
                   uint32_t stream_id, uint32_t length);
 bool yp_ym_decode(const uint8_t in[YP_YM_HDR_LEN], struct yp_ym_hdr *hdr);
 
+// 组装一个完整的帧（头部 + 负载）。只有 DATA 帧携带 `len` 字节负载；
+// 其余类型的 `len` 是头部里的标量值（窗口增量、ping 值、go-away 码），
+// 不产生任何负载字节。返回写入 out 的字节数，缓冲区不足或参数非法时返回 0。
+size_t yp_ym_frame_build(uint8_t *out, size_t cap, uint8_t type, uint16_t flags,
+                         uint32_t stream_id, const void *payload, uint32_t len);
+
 // 缓冲区中已有一个完整帧（*frame_len = 头部 + 负载）时返回 1，
 // 需要更多字节时返回 0，协议违规时返回 -1。
 int yp_ym_next_frame(const uint8_t *buf, size_t len, size_t max_payload,

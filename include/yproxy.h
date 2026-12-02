@@ -21,7 +21,7 @@ typedef enum {
   YP_EV_CONNECTED = 0,    // WebSocket 握手完成，Yamux 会话可用
   YP_EV_DISCONNECTED,     // WebSocket 已关闭；所有流均已拆除
   YP_EV_STREAM_OPEN,      // 流已被接受，且目标 TCP 已连接
-  YP_EV_STREAM_DATA,      // 从目标 TCP socket 收到的负载数据
+  YP_EV_STREAM_DATA,      // 对端发来、正在转发给目标 TCP 的负载数据
   YP_EV_STREAM_CLOSE,     // 流已结束，.code 说明原因
   YP_EV_ERROR             // 非致命或致命错误，.message 包含详情
 } yp_event_type;

@@ -99,6 +99,23 @@ bool yp_ym_decode(const uint8_t in[YP_YM_HDR_LEN], struct yp_ym_hdr *hdr) {
   return true;
 }
 
+size_t yp_ym_frame_build(uint8_t *out, size_t cap, uint8_t type, uint16_t flags,
+                         uint32_t stream_id, const void *payload, uint32_t len) {
+  size_t body = 0, total;
+  if (out == NULL) return 0;
+  if (type == YP_YM_DATA) {
+    if (len > 0 && payload == NULL) return 0;
+    body = len;
+  } else {
+    payload = NULL;  // 标量帧：len 只写入头部，不携带负载
+  }
+  total = YP_YM_HDR_LEN + body;
+  if (cap < total) return 0;
+  yp_ym_encode(out, type, flags, stream_id, len);
+  if (body > 0) memcpy(out + YP_YM_HDR_LEN, payload, body);
+  return total;
+}
+
 int yp_ym_next_frame(const uint8_t *buf, size_t len, size_t max_payload,
                      struct yp_ym_hdr *hdr, size_t *frame_len) {
   struct yp_ym_hdr h;
@@ -161,9 +178,11 @@ int yp_parse_connect(const uint8_t *buf, size_t len, size_t max_line,
   const size_t plen = sizeof(prefix) - 1;
   size_t i, eol = 0, colon = 0, host_len, port_len, value = 0;
 
-  if (buf == NULL || host == NULL || port == NULL || line_len == NULL) {
+  if (host == NULL || port == NULL || line_len == NULL) {
     return -1;
   }
+  if (len == 0) return 0;  // 还没有可判定的字节（head 缓冲此时尚未分配）
+  if (buf == NULL) return -1;
   if (len < plen) {
     return memcmp(buf, prefix, len) == 0 ? 0 : -1;
   }

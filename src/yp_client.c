@@ -8,12 +8,8 @@
 
 static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
                            const char *message);
-static void stream_destroy_ex(yp_client *c, struct yp_stream *s, int code,
-                              const char *message, struct mg_connection *self);
 static void stream_fail(yp_client *c, struct yp_stream *s, int code,
                         const char *message);
-static void stream_fail_ex(yp_client *c, struct yp_stream *s, int code,
-                           const char *message, struct mg_connection *self);
 static void session_fail(yp_client *c, const char *reason);
 static bool client_connect(yp_client *c);
 static void client_tick(yp_client *c);
@@ -60,15 +56,10 @@ static bool ws_send_frame(yp_client *c, uint8_t type, uint16_t flags,
   size_t total;
 
   if (c->ws == NULL || !c->connected) return false;
-  if (len > YP_YM_IO_SIZE) len = YP_YM_IO_SIZE;
-  if (type != YP_YM_DATA) len = 0;
-  if (len > 0 && payload == NULL) return false;
-  yp_ym_encode(frame, type, flags, stream_id, len);
-  total = YP_YM_HDR_LEN;
-  if (len > 0 && payload != NULL) {
-    memcpy(frame + YP_YM_HDR_LEN, payload, len);
-    total += len;
-  }
+  if (type == YP_YM_DATA && len > YP_YM_IO_SIZE) len = YP_YM_IO_SIZE;
+  total = yp_ym_frame_build(frame, sizeof(frame), type, flags, stream_id,
+                            payload, len);
+  if (total == 0) return false;
   {
     size_t sent = mg_ws_send(c->ws, frame, total, WEBSOCKET_OP_BINARY);
     if (sent != total) {
@@ -127,8 +118,8 @@ static struct yp_stream *stream_new(yp_client *c, uint32_t id) {
   return s;
 }
 
-static void stream_destroy_ex(yp_client *c, struct yp_stream *s, int code,
-                              const char *message, struct mg_connection *self) {
+static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
+                           const char *message) {
   struct mg_connection *tcp;
   const char *target = s->target[0] != '\0' ? s->target : NULL;
 
@@ -137,14 +128,12 @@ static void stream_destroy_ex(yp_client *c, struct yp_stream *s, int code,
   tcp = s->tcp;
   s->tcp = NULL;
   if (tcp != NULL) {
-    tcp->fn_data = NULL;  // 避免用已释放的流重入回调
-    if (tcp == self) {
-      // 该连接正在被 mongoose 派发，立即释放会导致 UAF；
-      // 交给 mongoose 在本轮循环末尾安全关闭。
-      tcp->is_closing = 1;
-    } else {
-      mg_close_conn(tcp);
-    }
+    // 只做标记，交给 mongoose 在轮询末尾关闭（closesocket + 释放）。
+    // 不能直接调用 mg_close_conn()：它既不关闭 socket（每次都会泄漏一个
+    // fd，对端也看不到关闭），又会在回调中摘除并释放“下一个”连接，
+    // 使 mg_mgr_poll 的遍历踩到已释放内存。
+    tcp->fn_data = NULL;
+    tcp->is_closing = 1;
   }
   yp_logf(c, 2, "stream %u closed (code=%d%s%s)", s->id, code,
           message != NULL ? ", " : "", message != NULL ? message : "");
@@ -155,21 +144,11 @@ static void stream_destroy_ex(yp_client *c, struct yp_stream *s, int code,
   free(s);
 }
 
-static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
-                           const char *message) {
-  stream_destroy_ex(c, s, code, message, NULL);
-}
-
 // 拒绝一个流：先用 RST 通知对端，然后释放本地状态。
-static void stream_fail_ex(yp_client *c, struct yp_stream *s, int code,
-                           const char *message, struct mg_connection *self) {
-  ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, s->id, NULL, 0);
-  stream_destroy_ex(c, s, code, message, self);
-}
-
 static void stream_fail(yp_client *c, struct yp_stream *s, int code,
                         const char *message) {
-  stream_fail_ex(c, s, code, message, NULL);
+  ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, s->id, NULL, 0);
+  stream_destroy(c, s, code, message);
 }
 
 // ---------------------------------------------------------------------------
@@ -200,8 +179,7 @@ static void flush_to_tcp(struct yp_stream *s) {
 // TCP -> WS 方向
 // ---------------------------------------------------------------------------
 // 返回 1 表示该流已在内部被销毁，调用方必须立即停止使用 s。
-static int pump_tcp_to_ws(struct yp_stream *s, bool final,
-                          struct mg_connection *self) {
+static int pump_tcp_to_ws(struct yp_stream *s, bool final) {
   yp_client *c = s->client;
   struct mg_connection *tcp = s->tcp;
 
@@ -219,8 +197,8 @@ static int pump_tcp_to_ws(struct yp_stream *s, bool final,
   if (tcp != NULL && tcp->recv.len > c->cfg.max_stream_buffer) {
     yp_logf(c, 0, "stream %u overflow: %u bytes pending for peer", s->id,
             (unsigned) tcp->recv.len);
-    stream_fail_ex(c, s, YP_CLOSE_OVERFLOW,
-                   "peer window stalled, buffer limit hit", self);
+    stream_fail(c, s, YP_CLOSE_OVERFLOW,
+                "peer window stalled, buffer limit hit");
     return 1;
   }
   if (final && tcp != NULL && tcp->recv.len > 0) {
@@ -257,7 +235,7 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
       flush_to_tcp(s);
       break;
     case MG_EV_READ:
-      (void) pump_tcp_to_ws(s, false, conn);
+      (void) pump_tcp_to_ws(s, false);
       break;
     case MG_EV_WRITE:
       flush_to_tcp(s);
@@ -283,17 +261,16 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
       } else if (s->state == YP_ST_TCP_CONNECTING) {
         failed = true;
       } else {
-        if (pump_tcp_to_ws(s, true, conn) == 1) return;  // 流已销毁
+        if (pump_tcp_to_ws(s, true) == 1) return;  // 流已销毁
         ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_FIN, s->id, NULL, 0);
       }
       // 该连接已经消失：绝不要对其调用 mg_close_conn()。
       s->tcp = NULL;
       conn->fn_data = NULL;
       if (failed) {
-        stream_fail_ex(c, s, YP_CLOSE_TCP_CONNECT_FAILED,
-                       "target connect failed", conn);
+        stream_fail(c, s, YP_CLOSE_TCP_CONNECT_FAILED, "target connect failed");
       } else {
-        stream_destroy_ex(c, s, code, why, conn);
+        stream_destroy(c, s, code, why);
       }
       break;
     }
@@ -341,6 +318,8 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
   char host[128];
   uint16_t port = 0;
   size_t line_len = 0;
+  const uint8_t *rest = NULL;
+  size_t rest_len = 0;
   int rc = yp_parse_connect(s->head.buf, s->head.len, c->cfg.max_connect_line,
                             host, sizeof(host), &port, &line_len);
 
@@ -356,11 +335,13 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
   yp_buf_consume(&s->head, line_len);
   s->consumed += (uint32_t) line_len;  // CONNECT 行本身也计入已消耗
   if (s->head.len > 0) {
-    if (!yp_buf_append(&s->to_tcp, s->head.buf, s->head.len)) {
+    rest = s->head.buf;
+    rest_len = s->head.len;
+    if (!yp_buf_append(&s->to_tcp, rest, rest_len)) {
       stream_fail(c, s, YP_CLOSE_OVERFLOW, "out of memory");
       return false;
     }
-    yp_buf_consume(&s->head, s->head.len);
+    yp_buf_consume(&s->head, rest_len);
   }
   yp_logf(c, 2, "stream %u CONNECT accepted: %s:%u", s->id, host,
           (unsigned) port);
@@ -368,6 +349,10 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
     stream_fail(c, s, YP_CLOSE_TCP_CONNECT_FAILED,
                 "cannot create target connection");
     return false;
+  }
+  // 与 CONNECT 行同帧到达的首块隧道数据同样要上报，否则事件流会漏掉这段字节。
+  if (rest_len > 0) {
+    emit_event(c, YP_EV_STREAM_DATA, s->id, s->target, rest, rest_len, 0, NULL);
   }
   return true;
 }
@@ -484,7 +469,7 @@ static void handle_window_frame(yp_client *c, const struct yp_ym_hdr *h) {
     }
   }
   if (h->length > 0 && s->tcp != NULL) {
-    (void) pump_tcp_to_ws(s, false, NULL);
+    (void) pump_tcp_to_ws(s, false);
   }
 }
 
@@ -849,7 +834,7 @@ void yp_destroy(yp_client *c) {
     struct mg_connection *ws = c->ws;
     c->ws = NULL;
     ws->fn_data = NULL;
-    mg_close_conn(ws);
+    ws->is_closing = 1;  // 由 mg_mgr_free() 负责 closesocket()
   }
   close_all_streams(c, YP_CLOSE_LOCAL_SHUTDOWN, "destroyed");
   yp_buf_free(&c->rx);
@@ -881,13 +866,15 @@ void yp_poll(yp_client *c, int wait_ms) {
 
 int yp_run(yp_client *c) {
   if (c == NULL) return -1;
-  if (c->stop_requested) return 0;  // 已在启动前被取消
-  if (!c->started) {
+  if (!c->stop_requested && !c->started) {
     if (yp_start(c) != 0) return -1;
   }
   while (!c->stop_requested) {
     yp_poll(c, 50);
   }
+  // 收尾：执行一次 tick，确保 stop 恰好落在两轮轮询之间时，
+  // 流、目标连接与 WebSocket 也会被拆除。
+  client_tick(c);
   return 0;
 }
 

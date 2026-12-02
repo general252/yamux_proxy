@@ -79,7 +79,7 @@ static void on_event(yp_client *c, const yp_event *ev, void *ud) {
   switch (ev->type) {
     case YP_EV_CONNECTED:    /* WS+Yamux 就绪 */ break;
     case YP_EV_STREAM_OPEN:  /* ev->target 已连通 */ break;
-    case YP_EV_STREAM_DATA:  /* ev->data/ev->len，仅在回调内有效 */ break;
+    case YP_EV_STREAM_DATA:  /* 对端→目标的负载（ev->data/ev->len），仅回调内有效 */ break;
     case YP_EV_STREAM_CLOSE: /* ev->code 为 YP_CLOSE_* */ break;
     case YP_EV_ERROR:        /* ev->message */ break;
     case YP_EV_DISCONNECTED: /* 所有流已清理，等待重连 */ break;
