@@ -168,18 +168,26 @@ int yp_parse_connect(const uint8_t *buf, size_t len, size_t max_line,
     return memcmp(buf, prefix, len) == 0 ? 0 : -1;
   }
   if (memcmp(buf, prefix, plen) != 0) return -1;
-  if (len > max_line + 2) return -1;  // 永远无法构成合法的行
 
-  for (i = plen; i < len; i++) {
-    if (buf[i] == '\r') {
-      if (i + 1 >= len) return 0;  // LF 可能仍在传输途中
-      if (buf[i + 1] != '\n') return -1;
-      eol = i;
-      break;
+  // 只在可能容纳该行的窗口内扫描；同一帧中行之后的负载字节
+  // 不参与行的合法性判断。
+  {
+    size_t limit = max_line + 2;
+    if (limit > len) limit = len;
+    for (i = plen; i < limit; i++) {
+      if (buf[i] == '\r') {
+        if (i + 1 >= len) return 0;  // LF 可能仍在传输途中
+        if (buf[i + 1] != '\n') return -1;
+        eol = i;
+        break;
+      }
+      if (buf[i] == '\n') return -1;  // 单独的 LF 不合法
     }
-    if (buf[i] == '\n') return -1;  // 单独的 LF 不合法
   }
-  if (eol == 0) return 0;  // 需要更多字节
+  if (eol == 0) {
+    // 窗口已用尽仍没有行结束符：该行超长，继续等待也不会变合法。
+    return len >= max_line + 2 ? -1 : 0;
+  }
   if (eol + 2 > max_line + 2) return -1;
   if (eol <= plen) return -1;
 

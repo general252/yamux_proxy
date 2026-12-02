@@ -49,8 +49,10 @@ endif()
 
 if(YP_BUILD_TESTS)
   enable_testing()
+  target_compile_definitions(yproxy PRIVATE YP_TEST_HOOKS)
   add_executable(yproxy_tests tests/test_unit.c)
   target_link_libraries(yproxy_tests PRIVATE yproxy)
+  target_compile_definitions(yproxy_tests PRIVATE YP_TEST_HOOKS)
   target_include_directories(yproxy_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mongoose)

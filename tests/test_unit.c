@@ -191,6 +191,18 @@ static void test_connect_parser(void) {
     CHECK_EQ_INT(line_len, 26);
     CHECK(memcmp(ok + line_len, "HELLO", 5) == 0);
   }
+  // 同一帧中行后的负载超过 max_connect_line 时，行本身仍然合法。
+  {
+    char big[2100];
+    size_t n = (size_t) snprintf(big, sizeof(big), "%s", line);
+    memset(big + n, 'x', sizeof(big) - n - 1);
+    big[sizeof(big) - 1] = '\0';
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) big, strlen(big), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 1);
+    CHECK_EQ_INT(line_len, strlen(line));
+    CHECK(strcmp(host, "192.168.6.66") == 0);
+  }
   // 超长行。
   memset(long_line, 'a', sizeof(long_line));
   memcpy(long_line, "CONNECT tcp://", 14);
@@ -245,6 +257,75 @@ static void test_lifecycle_smoke(void) {
   CHECK(yp_create(&cfg, NULL, NULL) == NULL);
   cfg.ws_url = "";
   CHECK(yp_create(&cfg, NULL, NULL) == NULL);
+}
+
+// ---------------------------------------------------------------------------
+// 针对已修复缺陷的回归用例（依赖 YP_TEST_HOOKS 直接驱动内部状态机）。
+static void test_protocol_regressions(void) {
+  yp_config cfg;
+  yp_client *c;
+  uint8_t frame[YP_YM_HDR_LEN];
+  struct yp_stream *s;
+
+  printf("test_protocol_regressions\n");
+  yp_config_default(&cfg);
+  cfg.ws_url = "ws://127.0.0.1:1/tunnel";
+  cfg.reconnect_max_ms = 0;
+  c = yp_create(&cfg, NULL, NULL);
+  CHECK(c != NULL);
+  if (c == NULL) return;
+
+  // 1) 尚未拨号的流收到 FIN（带窗口增量）时必须安全销毁，而不是
+  //    在释放后继续访问 send_window。
+  s = yp_test_stream_new(c, 7);
+  CHECK(s != NULL);
+  yp_ym_encode(frame, YP_YM_WINDOW_UPDATE, YP_YM_FIN, 7, 1024);
+  yp_test_feed(c, frame, sizeof(frame));
+  CHECK_EQ_INT(yp_stream_count(c), 0);
+
+  // 2) 会话失败后必须停止解析，后续帧不得再创建新流。
+  s = yp_test_stream_new(c, 9);
+  CHECK(s != NULL);
+  yp_ym_encode(frame, YP_YM_DATA, YP_YM_SYN, 9, 0);
+  yp_test_feed(c, frame, sizeof(frame));  // 重复 SYN -> 会话失败
+  yp_ym_encode(frame, YP_YM_DATA, YP_YM_SYN, 11, 0);
+  yp_test_feed(c, frame, sizeof(frame));
+  CHECK_EQ_INT(yp_stream_count(c), 1);  // 仅剩流 9
+  yp_destroy(c);
+
+  // 3) 单条 WS 消息超过配置上限时判定会话失败并记录错误。
+  yp_config_default(&cfg);
+  cfg.ws_url = "ws://127.0.0.1:1/tunnel";
+  cfg.reconnect_max_ms = 0;
+  cfg.max_ws_message = 16;
+  c = yp_create(&cfg, NULL, NULL);
+  CHECK(c != NULL);
+  if (c != NULL) {
+    uint8_t big[32];
+    memset(big, 0, sizeof(big));
+    yp_test_feed(c, big, sizeof(big));
+    CHECK(strstr(yp_last_error(c), "limit") != NULL);
+    yp_destroy(c);
+  }
+}
+
+// ---------------------------------------------------------------------------
+static void test_stop_before_run(void) {
+  yp_config cfg;
+  yp_client *c;
+
+  printf("test_stop_before_run\n");
+  yp_config_default(&cfg);
+  cfg.ws_url = "ws://127.0.0.1:1/tunnel";
+  cfg.reconnect_max_ms = 0;
+  c = yp_create(&cfg, NULL, NULL);
+  CHECK(c != NULL);
+  if (c == NULL) return;
+  yp_stop(c);  // 在启动前取消
+  CHECK_EQ_INT(yp_run(c), 0);
+  CHECK(!yp_is_connected(c));
+  CHECK_EQ_INT(yp_stream_count(c), 0);
+  yp_destroy(c);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +384,8 @@ int main(void) {
   test_connect_parser();
   test_backoff();
   test_lifecycle_smoke();
+  test_protocol_regressions();
+  test_stop_before_run();
   test_live();
   printf("\n%d checks, %d failure(s)\n", g_checked, g_failed);
   return g_failed == 0 ? 0 : 1;

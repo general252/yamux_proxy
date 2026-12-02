@@ -43,7 +43,7 @@ enum {
 typedef struct yp_event {
   yp_event_type type;
   uint32_t stream_id;  // 不属于任何流时为 0
-  const char *target;  // YP_EV_STREAM_OPEN："host:port" 文本，其他事件为 NULL
+  const char *target;  // 所属流的 "host:port" 文本；与会话级事件无关时为 NULL
   const uint8_t *data; // YP_EV_STREAM_DATA：负载数据，仅在回调期间有效
   size_t len;
   int code;            // STREAM_CLOSE 时为 YP_CLOSE_*，其他情况为 0
@@ -88,6 +88,7 @@ typedef struct yp_config {
   size_t max_connect_line;          // 默认 1024
   size_t max_frame_payload;         // 默认 1 MiB
   size_t max_stream_buffer;         // 默认 4 MiB（每个方向）
+  size_t max_ws_message;            // 单条 WS 消息上限，默认 4 MiB
   uint32_t stream_window;           // 接收窗口，默认 256 KiB
   int max_streams;                  // 并发流数量，默认 256
   int log_level;                    // 0=error 1=warn 2=info 3=debug，默认 1
@@ -105,7 +106,7 @@ yp_client *yp_create(const yp_config *cfg, yp_event_fn fn, void *userdata);
 void yp_destroy(yp_client *client);
 
 // 启动客户端并请求立即建立连接。非阻塞。
-// 成功返回 0，无法初始化网络时返回 -1。
+// 成功返回 0；无法创建初始连接（例如内存不足或 URL 非法）时返回 -1。
 int yp_start(yp_client *client);
 
 // 执行一次事件循环迭代，最多等待 wait_ms 毫秒的 I/O（内部会做上限
@@ -113,7 +114,7 @@ int yp_start(yp_client *client);
 void yp_poll(yp_client *client, int wait_ms);
 
 // 阻塞式便捷封装：持续轮询，直到 yp_stop() 被调用或发生致命错误。
-// 干净停止时返回 0。
+// 若在调用前已请求停止，则立即返回 0，不会建立连接。
 int yp_run(yp_client *client);
 
 // 请求关闭。可在信号处理函数或其他线程中安全调用。

@@ -8,10 +8,14 @@
 
 static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
                            const char *message);
+static void stream_destroy_ex(yp_client *c, struct yp_stream *s, int code,
+                              const char *message, struct mg_connection *self);
 static void stream_fail(yp_client *c, struct yp_stream *s, int code,
                         const char *message);
+static void stream_fail_ex(yp_client *c, struct yp_stream *s, int code,
+                           const char *message, struct mg_connection *self);
 static void session_fail(yp_client *c, const char *reason);
-static void client_connect(yp_client *c);
+static bool client_connect(yp_client *c);
 static void client_tick(yp_client *c);
 
 // ---------------------------------------------------------------------------
@@ -65,9 +69,16 @@ static bool ws_send_frame(yp_client *c, uint8_t type, uint16_t flags,
     memcpy(frame + YP_YM_HDR_LEN, payload, len);
     total += len;
   }
-  if (mg_ws_send(c->ws, frame, total, WEBSOCKET_OP_BINARY) != total) {
-    yp_logf(c, 0, "websocket send failed (stream %u)", stream_id);
-    return false;
+  {
+    size_t sent = mg_ws_send(c->ws, frame, total, WEBSOCKET_OP_BINARY);
+    if (sent != total) {
+      // mg_ws_send 在内存不足时可能只写入部分字节；残留的半帧会破坏
+      // 后续帧边界，因此直接判定该连接不可继续使用。
+      yp_logf(c, 0, "websocket send failed (stream %u, %u/%u bytes)",
+              stream_id, (unsigned) sent, (unsigned) total);
+      c->ws->is_closing = 1;
+      return false;
+    }
   }
   c->stats.ws_bytes_out += total;
   return true;
@@ -116,8 +127,8 @@ static struct yp_stream *stream_new(yp_client *c, uint32_t id) {
   return s;
 }
 
-static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
-                           const char *message) {
+static void stream_destroy_ex(yp_client *c, struct yp_stream *s, int code,
+                              const char *message, struct mg_connection *self) {
   struct mg_connection *tcp;
   const char *target = s->target[0] != '\0' ? s->target : NULL;
 
@@ -127,7 +138,13 @@ static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
   s->tcp = NULL;
   if (tcp != NULL) {
     tcp->fn_data = NULL;  // 避免用已释放的流重入回调
-    mg_close_conn(tcp);
+    if (tcp == self) {
+      // 该连接正在被 mongoose 派发，立即释放会导致 UAF；
+      // 交给 mongoose 在本轮循环末尾安全关闭。
+      tcp->is_closing = 1;
+    } else {
+      mg_close_conn(tcp);
+    }
   }
   yp_logf(c, 2, "stream %u closed (code=%d%s%s)", s->id, code,
           message != NULL ? ", " : "", message != NULL ? message : "");
@@ -138,11 +155,21 @@ static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
   free(s);
 }
 
+static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
+                           const char *message) {
+  stream_destroy_ex(c, s, code, message, NULL);
+}
+
 // 拒绝一个流：先用 RST 通知对端，然后释放本地状态。
+static void stream_fail_ex(yp_client *c, struct yp_stream *s, int code,
+                           const char *message, struct mg_connection *self) {
+  ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, s->id, NULL, 0);
+  stream_destroy_ex(c, s, code, message, self);
+}
+
 static void stream_fail(yp_client *c, struct yp_stream *s, int code,
                         const char *message) {
-  ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, s->id, NULL, 0);
-  stream_destroy(c, s, code, message);
+  stream_fail_ex(c, s, code, message, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +199,9 @@ static void flush_to_tcp(struct yp_stream *s) {
 // ---------------------------------------------------------------------------
 // TCP -> WS 方向
 // ---------------------------------------------------------------------------
-static void pump_tcp_to_ws(struct yp_stream *s, bool final) {
+// 返回 1 表示该流已在内部被销毁，调用方必须立即停止使用 s。
+static int pump_tcp_to_ws(struct yp_stream *s, bool final,
+                          struct mg_connection *self) {
   yp_client *c = s->client;
   struct mg_connection *tcp = s->tcp;
 
@@ -190,13 +219,15 @@ static void pump_tcp_to_ws(struct yp_stream *s, bool final) {
   if (tcp != NULL && tcp->recv.len > c->cfg.max_stream_buffer) {
     yp_logf(c, 0, "stream %u overflow: %u bytes pending for peer", s->id,
             (unsigned) tcp->recv.len);
-    stream_fail(c, s, YP_CLOSE_OVERFLOW, "peer window stalled, buffer limit hit");
-    return;
+    stream_fail_ex(c, s, YP_CLOSE_OVERFLOW,
+                   "peer window stalled, buffer limit hit", self);
+    return 1;
   }
   if (final && tcp != NULL && tcp->recv.len > 0) {
     yp_logf(c, 1, "stream %u dropping %u bytes at teardown", s->id,
             (unsigned) tcp->recv.len);
   }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +244,12 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
   switch (ev) {
     case MG_EV_CONNECT:
       if (s->state != YP_ST_TCP_CONNECTING) break;
+      if (s->tcp == NULL) {
+        // mg_connect() 在目标立即可达时会同步派发本事件，而此时
+        // stream_dial() 尚未拿到连接指针；由它返回后补做收尾。
+        s->tcp_connect_ready = 1;
+        break;
+      }
       s->state = YP_ST_PROXYING;
       s->connect_deadline_ms = 0;
       yp_logf(c, 2, "stream %u connected to %s", s->id, s->target);
@@ -220,7 +257,7 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
       flush_to_tcp(s);
       break;
     case MG_EV_READ:
-      pump_tcp_to_ws(s, false);
+      (void) pump_tcp_to_ws(s, false, conn);
       break;
     case MG_EV_WRITE:
       flush_to_tcp(s);
@@ -246,16 +283,17 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
       } else if (s->state == YP_ST_TCP_CONNECTING) {
         failed = true;
       } else {
-        pump_tcp_to_ws(s, true);
+        if (pump_tcp_to_ws(s, true, conn) == 1) return;  // 流已销毁
         ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_FIN, s->id, NULL, 0);
       }
       // 该连接已经消失：绝不要对其调用 mg_close_conn()。
       s->tcp = NULL;
       conn->fn_data = NULL;
       if (failed) {
-        stream_fail(c, s, YP_CLOSE_TCP_CONNECT_FAILED, "target connect failed");
+        stream_fail_ex(c, s, YP_CLOSE_TCP_CONNECT_FAILED,
+                       "target connect failed", conn);
       } else {
-        stream_destroy(c, s, code, why);
+        stream_destroy_ex(c, s, code, why, conn);
       }
       break;
     }
@@ -264,26 +302,35 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
   }
 }
 
-static void stream_dial(struct yp_stream *s, const char *host, uint16_t port) {
+static bool stream_dial(struct yp_stream *s, const char *host, uint16_t port) {
   yp_client *c = s->client;
   char url[256];
   struct mg_connection *tcp;
 
-  if (strlen(host) + 16 >= sizeof(url)) {
-    stream_fail(c, s, YP_CLOSE_TCP_CONNECT_FAILED, "target name too long");
-    return;
-  }
+  if (strlen(host) + 16 >= sizeof(url)) return false;
   snprintf(s->target, sizeof(s->target), "%s:%u", host, (unsigned) port);
   snprintf(url, sizeof(url), "tcp://%s:%u", host, (unsigned) port);
-  tcp = mg_connect(&c->mgr, url, tcp_event_handler, s);
-  if (tcp == NULL) {
-    stream_fail(c, s, YP_CLOSE_TCP_CONNECT_FAILED, "cannot allocate connection");
-    return;
-  }
-  s->tcp = tcp;
+
+  // 必须先进入 CONNECTING 状态：目标立即可达时 mg_connect() 会同步
+  // 派发 MG_EV_CONNECT，回调依赖该状态判断是否接受连接。
   s->state = YP_ST_TCP_CONNECTING;
+  s->tcp_connect_ready = 0;
   s->connect_deadline_ms = mg_millis() + c->cfg.tcp_connect_timeout_ms;
+  tcp = mg_connect(&c->mgr, url, tcp_event_handler, s);
+  if (tcp == NULL) return false;
+  s->tcp = tcp;
   yp_logf(c, 2, "stream %u dialing %s", s->id, url);
+
+  if (s->tcp_connect_ready) {
+    // 连接事件已在 mg_connect() 内部同步到达，这里补做正常收尾。
+    s->tcp_connect_ready = 0;
+    s->state = YP_ST_PROXYING;
+    s->connect_deadline_ms = 0;
+    yp_logf(c, 2, "stream %u connected to %s", s->id, s->target);
+    emit_event(c, YP_EV_STREAM_OPEN, s->id, s->target, NULL, 0, 0, NULL);
+    flush_to_tcp(s);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,13 +344,7 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
   int rc = yp_parse_connect(s->head.buf, s->head.len, c->cfg.max_connect_line,
                             host, sizeof(host), &port, &line_len);
 
-  if (rc == 0) {
-    if (s->head.len > c->cfg.max_connect_line + 2) {
-      stream_fail(c, s, YP_CLOSE_BAD_CONNECT, "CONNECT line too long");
-      return false;
-    }
-    return true;
-  }
+  if (rc == 0) return true;  // 行尚未完整，继续等待后续字节
   if (rc < 0) {
     yp_logf(c, 0, "stream %u invalid CONNECT frame", s->id);
     emit_event(c, YP_EV_ERROR, s->id, NULL, NULL, 0, 0,
@@ -323,7 +364,11 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
   }
   yp_logf(c, 2, "stream %u CONNECT accepted: %s:%u", s->id, host,
           (unsigned) port);
-  stream_dial(s, host, port);
+  if (!stream_dial(s, host, port)) {
+    stream_fail(c, s, YP_CLOSE_TCP_CONNECT_FAILED,
+                "cannot create target connection");
+    return false;
+  }
   return true;
 }
 
@@ -422,6 +467,11 @@ static void handle_window_frame(yp_client *c, const struct yp_ym_hdr *h) {
     stream_destroy(c, s, YP_CLOSE_REMOTE_RST, "peer reset");
     return;
   }
+  // 先更新发送窗口，再处理 FIN；任何销毁分支之后都不得再访问 s。
+  if (h->length > 0) {
+    uint32_t next = s->send_window + h->length;
+    s->send_window = next < s->send_window ? 0xffffffffu : next;
+  }
   if ((h->flags & YP_YM_FIN) != 0) {
     struct mg_connection *tcp = s->tcp;
     flush_to_tcp(s);
@@ -430,12 +480,11 @@ static void handle_window_frame(yp_client *c, const struct yp_ym_hdr *h) {
       tcp->is_draining = 1;
     } else {
       stream_destroy(c, s, YP_CLOSE_NORMAL, "peer closed");
+      return;
     }
   }
-  if (h->length > 0) {
-    uint32_t next = s->send_window + h->length;
-    s->send_window = next < s->send_window ? 0xffffffffu : next;
-    if (s->tcp != NULL) pump_tcp_to_ws(s, false);
+  if (h->length > 0 && s->tcp != NULL) {
+    (void) pump_tcp_to_ws(s, false, NULL);
   }
 }
 
@@ -475,6 +524,15 @@ static void handle_frame(yp_client *c, const struct yp_ym_hdr *h,
 static void ws_feed(yp_client *c, const uint8_t *data, size_t len) {
   size_t off = 0;
 
+  if (c->abort_session) {
+    c->rx.len = 0;
+    return;
+  }
+  if (len > 0 && c->cfg.max_ws_message > 0 &&
+      len > c->cfg.max_ws_message) {
+    session_fail(c, "websocket message exceeds configured limit");
+    return;
+  }
   if (len > 0 && !yp_buf_append(&c->rx, data, len)) {
     session_fail(c, "out of memory buffering websocket data");
     return;
@@ -496,7 +554,11 @@ static void ws_feed(yp_client *c, const uint8_t *data, size_t len) {
     payload = frame_len > YP_YM_HDR_LEN ? c->rx.buf + off + YP_YM_HDR_LEN : NULL;
     handle_frame(c, &h, payload);
     off += frame_len;
-    if (c->ws == NULL) return;
+    if (c->ws == NULL || c->abort_session) {
+      // 会话已失败或被拆除：丢弃剩余字节，避免继续分配资源或新建流。
+      c->rx.len = 0;
+      return;
+    }
   }
   yp_buf_consume(&c->rx, off);
 }
@@ -514,6 +576,7 @@ static void session_fail(yp_client *c, const char *reason) {
   err_set(c, reason);
   yp_logf(c, 0, "session failure: %s", reason);
   emit_event(c, YP_EV_ERROR, 0, NULL, NULL, 0, 0, reason);
+  c->abort_session = 1;
   if (c->ws != NULL) c->ws->is_closing = 1;
 }
 
@@ -581,13 +644,14 @@ static void ws_event_handler(struct mg_connection *conn, int ev, void *ev_data) 
         struct mg_tls_opts opts;
         memset(&opts, 0, sizeof(opts));
         opts.name = mg_url_host(c->ws_url);
-        if (c->cfg.tls_ca_pem != NULL) opts.ca = mg_str(c->cfg.tls_ca_pem);
+        if (c->tls_ca_pem != NULL) opts.ca = mg_str(c->tls_ca_pem);
         opts.skip_verification = c->cfg.tls_skip_verify;
         mg_tls_init(conn, &opts);
       }
       break;
     case MG_EV_WS_OPEN: {
       c->connected = 1;
+      c->abort_session = 0;
       if (c->had_connection) c->stats.reconnects++;
       c->had_connection = 1;
       c->backoff_ms = 0;
@@ -625,6 +689,7 @@ static void ws_event_handler(struct mg_connection *conn, int ev, void *ev_data) 
       if (c->ws == conn) c->ws = NULL;
       was_connected = c->connected;
       c->connected = 0;
+      c->abort_session = 0;
       c->rx.len = 0;
       if (was_connected) {
         yp_logf(c, 1, "websocket disconnected");
@@ -645,11 +710,11 @@ static void ws_event_handler(struct mg_connection *conn, int ev, void *ev_data) 
   }
 }
 
-static void client_connect(yp_client *c) {
+static bool client_connect(yp_client *c) {
   struct mg_connection *ws;
   uint64_t now;
 
-  if (c->stop_requested || c->ws != NULL) return;
+  if (c->stop_requested || c->ws != NULL) return true;
   if (c->ws_headers != NULL && c->ws_headers[0] != '\0') {
     ws = mg_ws_connect(&c->mgr, c->ws_url, ws_event_handler, c, "%s",
                        c->ws_headers);
@@ -660,7 +725,7 @@ static void client_connect(yp_client *c) {
     yp_logf(c, 0, "cannot create websocket connection to %s", c->ws_url);
     c->stats.connect_errors++;
     schedule_reconnect(c);
-    return;
+    return false;
   }
   now = mg_millis();
   c->ws = ws;
@@ -670,6 +735,7 @@ static void client_connect(yp_client *c) {
   c->last_ym_ping_ms = now;
   c->ym_ping_sent_ms = 0;
   yp_logf(c, 2, "connecting to %s", c->ws_url);
+  return true;
 }
 
 static void client_tick(yp_client *c) {
@@ -725,6 +791,7 @@ void yp_config_default(yp_config *cfg) {
   cfg->max_connect_line = 1024;
   cfg->max_frame_payload = 1024 * 1024;
   cfg->max_stream_buffer = 4 * 1024 * 1024;
+  cfg->max_ws_message = 4 * 1024 * 1024;
   cfg->stream_window = YP_YM_INIT_WINDOW;
   cfg->max_streams = 256;
   cfg->log_level = 1;
@@ -742,11 +809,14 @@ yp_client *yp_create(const yp_config *cfg, yp_event_fn fn, void *userdata) {
   c->cfg = *cfg;
   c->ws_url = yp_strdup(cfg->ws_url);
   c->ws_headers = yp_strdup(cfg->ws_headers);
+  c->tls_ca_pem = yp_strdup(cfg->tls_ca_pem);
   c->on_event = fn;
   c->userdata = userdata;
-  if (c->ws_url == NULL || (cfg->ws_headers != NULL && c->ws_headers == NULL)) {
+  if (c->ws_url == NULL || (cfg->ws_headers != NULL && c->ws_headers == NULL) ||
+      (cfg->tls_ca_pem != NULL && c->tls_ca_pem == NULL)) {
     free(c->ws_url);
     free(c->ws_headers);
+    free(c->tls_ca_pem);
     free(c);
     return NULL;
   }
@@ -755,6 +825,7 @@ yp_client *yp_create(const yp_config *cfg, yp_event_fn fn, void *userdata) {
   if (c->cfg.max_connect_line == 0) c->cfg.max_connect_line = 1024;
   if (c->cfg.max_frame_payload == 0) c->cfg.max_frame_payload = 1024 * 1024;
   if (c->cfg.max_stream_buffer == 0) c->cfg.max_stream_buffer = 4 * 1024 * 1024;
+  if (c->cfg.max_ws_message == 0) c->cfg.max_ws_message = 4 * 1024 * 1024;
   if (c->cfg.stream_window < YP_YM_INIT_WINDOW) {
     c->cfg.stream_window = YP_YM_INIT_WINDOW;
   }
@@ -762,7 +833,11 @@ yp_client *yp_create(const yp_config *cfg, yp_event_fn fn, void *userdata) {
   if (c->cfg.stream_open_timeout_ms == 0) c->cfg.stream_open_timeout_ms = 10000;
   if (c->cfg.tcp_connect_timeout_ms == 0) c->cfg.tcp_connect_timeout_ms = 10000;
 
-  mg_log_set(c->cfg.log_level >= 3 ? MG_LL_DEBUG : MG_LL_ERROR);
+  // 仅当宿主尚未自定义 mongoose 全局日志级别（仍为默认 DEBUG）时才按本库
+  // 配置收敛，避免静默覆盖宿主的日志策略。
+  if (mg_log_level == MG_LL_DEBUG) {
+    mg_log_set(c->cfg.log_level >= 3 ? MG_LL_DEBUG : MG_LL_ERROR);
+  }
   mg_mgr_init(&c->mgr);
   c->err[0] = '\0';
   return c;
@@ -781,6 +856,7 @@ void yp_destroy(yp_client *c) {
   mg_mgr_free(&c->mgr);
   free(c->ws_url);
   free(c->ws_headers);
+  free(c->tls_ca_pem);
   free(c);
 }
 
@@ -790,7 +866,7 @@ int yp_start(yp_client *c) {
   c->started = 1;
   c->stop_requested = 0;
   c->next_reconnect_ms = 0;
-  client_connect(c);
+  if (!client_connect(c)) return -1;
   return 0;
 }
 
@@ -805,6 +881,7 @@ void yp_poll(yp_client *c, int wait_ms) {
 
 int yp_run(yp_client *c) {
   if (c == NULL) return -1;
+  if (c->stop_requested) return 0;  // 已在启动前被取消
   if (!c->started) {
     if (yp_start(c) != 0) return -1;
   }
@@ -838,3 +915,13 @@ void yp_get_stats(const yp_client *c, yp_stats *out) {
   }
   *out = c->stats;
 }
+
+#ifdef YP_TEST_HOOKS
+struct yp_stream *yp_test_stream_new(yp_client *c, uint32_t id) {
+  return c != NULL ? stream_new(c, id) : NULL;
+}
+
+void yp_test_feed(yp_client *c, const void *data, size_t len) {
+  if (c != NULL) ws_feed(c, (const uint8_t *) data, len);
+}
+#endif

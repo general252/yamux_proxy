@@ -109,6 +109,7 @@ struct yp_stream {
   uint32_t consumed;      // 已交给 TCP 但尚未确认的字节数
   uint32_t send_window;   // 我们仍可发送给对端的字节数
   uint64_t connect_deadline_ms;
+  int tcp_connect_ready;  // mg_connect 期间同步到达了连接成功事件
   char target[192];
 };
 
@@ -116,6 +117,7 @@ struct yp_client {
   yp_config cfg;
   char *ws_url;
   char *ws_headers;
+  char *tls_ca_pem;
 
   struct mg_mgr mgr;
   struct mg_connection *ws;
@@ -132,6 +134,7 @@ struct yp_client {
   volatile int started;
   volatile int stop_requested;
   int connected;
+  int abort_session;  // 会话已判定失败，停止解析后续帧
   int had_connection;
   uint64_t next_reconnect_ms;
   uint64_t backoff_ms;
@@ -143,5 +146,11 @@ struct yp_client {
 };
 
 void yp_logf(const yp_client *client, int level, const char *fmt, ...);
+
+#ifdef YP_TEST_HOOKS
+// 仅供测试构建使用：直接驱动内部状态机，生产构建中不可见。
+struct yp_stream *yp_test_stream_new(yp_client *client, uint32_t id);
+void yp_test_feed(yp_client *client, const void *data, size_t len);
+#endif
 
 #endif  // YP_INTERNAL_H
