@@ -4,3 +4,4 @@ out/
 *.o
 *.a
 *.exe
+/examples/go.sum

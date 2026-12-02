@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,6 +147,96 @@ func main() {
 		},
 	}
 
+	if false {
+		go func() {
+			time.Sleep(time.Second)
+			websocketClientDemo()
+		}()
+	}
+
 	http.Handle("/tunnel", s)
 	_ = http.ListenAndServe(":8080", nil)
+}
+
+// 模拟 yamux_proxy 的功能
+func websocketClientDemo() {
+
+	// 连接 websocket server
+	conn, err := websocket.Dial("ws://127.0.0.1:8080/tunnel", "", "http://localhost/")
+	if err != nil {
+		log.Println(err)
+		return
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	// 创建 yamux session
+	session, err := yamux.Client(conn, yamux.DefaultConfig())
+	if err != nil {
+		log.Println(err)
+		return
+	}
+
+	defer func() {
+		_ = session.Close()
+	}()
+
+	// 处理 yamux stream, 解析 CONNECT 请求, 并转发到目标 TCP 服务器
+	handleYaMuxStream := func(stream *yamux.Stream) {
+		defer func() {
+			_ = stream.Close()
+			log.Println("close stream")
+		}()
+
+		var buffer bytes.Buffer
+		tmpBuffer := make([]byte, 1)
+		for i := 0; i < 200; i++ {
+			n, err := stream.Read(tmpBuffer)
+			if err != nil {
+				return
+			}
+			if n == 0 {
+				return
+			}
+
+			buffer.Write(tmpBuffer[:n])
+			if strings.Contains(buffer.String(), "\r\n") {
+				break
+			}
+		}
+
+		// CONNECT tcp://192.168.6.66:8080\r\n
+		target := buffer.String()
+		log.Println(target)
+
+		ip := strings.ReplaceAll(strings.ReplaceAll(target, "\r\n", ""), "CONNECT tcp://", "")
+		log.Println(ip)
+
+		tcpConn, err := net.Dial("tcp4", ip)
+		if err != nil {
+			log.Println(err)
+			return
+		}
+
+		defer func() {
+			_ = tcpConn.Close()
+		}()
+
+		go func() {
+			_, _ = io.Copy(tcpConn, stream)
+		}()
+
+		_, _ = io.Copy(stream, tcpConn)
+	}
+
+	for {
+		stream, err := session.AcceptStream()
+		if err != nil {
+			log.Println(err)
+			return
+		}
+
+		go handleYaMuxStream(stream)
+	}
 }
