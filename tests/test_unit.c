@@ -1,4 +1,4 @@
-// yproxy 库的单元测试。不需要外部服务器；
+﻿// yproxy 库的单元测试。不需要外部服务器；
 // 可选的实连测试仅在设置了 YP_LIVE_WS_URL 时运行。
 #include <stdio.h>
 #include <stdlib.h>

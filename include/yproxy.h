@@ -1,4 +1,4 @@
-// yproxy —— 基于 cesanta/mongoose 构建的 WebSocket + Yamux 隧道客户端库。
+﻿// yproxy —— 基于 cesanta/mongoose 构建的 WebSocket + Yamux 隧道客户端库。
 //
 // 该库连接到一个 WebSocket 端点，在其之上以“被动”模式运行 Yamux 会话
 // （由远端对端打开流），校验每个被接受流的第一帧（"CONNECT tcp://host:port\r\n"），

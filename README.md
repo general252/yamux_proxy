@@ -1,4 +1,4 @@
-# yproxy
+﻿# yproxy
 
 基于 [cesanta/mongoose](https://github.com/cesanta/mongoose) 的 C 语言客户端库：在标准
 WebSocket 连接之上承载 **Yamux v1** 多路复用，被动接收服务端发起的流，校验流首帧

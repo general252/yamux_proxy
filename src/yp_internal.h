@@ -1,4 +1,4 @@
-// yproxy 实现及其测试共用的内部声明。
+﻿// yproxy 实现及其测试共用的内部声明。
 #ifndef YP_INTERNAL_H
 #define YP_INTERNAL_H
 
