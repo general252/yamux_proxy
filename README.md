@@ -14,6 +14,8 @@ src/yp_internal.h           内部结构（缓冲区、Yamux 常量、流/客户
 src/yp_util.c               缓冲区、Yamux 帧编解码、CONNECT 解析、退避、日志
 src/yp_client.c             WebSocket 连接、Yamux 会话、流生命周期、TCP 转发
 examples/yp_proxy_main.c    可直接运行的示例代理
+examples/server.go          配套的 Go 示例服务端（发起流、下发 CONNECT、驱动数据往返）
+examples/go.mod             server.go 的 Go module 定义（hashicorp/yamux、golang.org/x/net）
 tests/test_unit.c           单元测试 + 可选的真实服务端集成测试
 CMakeLists.txt              跨平台构建
 ```
@@ -58,6 +60,14 @@ cmake --build build -j
 
 ## 运行示例
 
+完整跑通链路需要先启动示例服务端 `examples/server.go`（Go 实现，见下文
+[示例服务端](#示例服务端go)），再启动客户端代理：
+
+```bash
+cd examples
+go run server.go    # 监听 :8080 的 /tunnel，并在 127.0.0.1 随机端口起一个回显目标
+```
+
 ```bash
 # 位置参数：WS 地址（拨号目标由服务端 CONNECT 行下发）
 ./build/yp_proxy ws://127.0.0.1:8080/tunnel
@@ -67,8 +77,42 @@ YP_WS_URL=wss://server:443/tunnel \
 YP_LOG_LEVEL=3 ./build/yp_proxy
 ```
 
+`yp_proxy` 不带参数时默认连接 `ws://127.0.0.1:8080/tunnel`，与 `server.go` 的默认
+监听一致，两者开箱即配。
+
 环境变量：`YP_WS_URL`、`YP_WS_HEADERS`（如 `"Authorization: Bearer x\r\n"`）、
 `YP_LOG_LEVEL`（0=error 1=warn 2=info 3=debug）。`SIGINT`/`SIGTERM` 会触发优雅停止。
+
+### 示例服务端（Go）
+
+`examples/server.go` 是与 `examples/yp_proxy_main.c` 配套的隧道服务端演示，用 Go +
+[hashicorp/yamux](https://github.com/hashicorp/yamux) +
+[golang.org/x/net/websocket](https://pkg.go.dev/golang.org/x/net/websocket) 实现，
+用于在不依赖真实生产服务端的情况下演示协议全流程：
+
+- 在 `:8080` 提供 WebSocket 服务，路径 `/tunnel`（`Handshake` 恒返回 nil，即不做
+  Origin 校验）；`yp_proxy` 的默认 `ws_url` 正好指向这里。
+- 每条 WebSocket 连接建立一条 yamux 服务端会话（流 ID 为偶数），主动 `Open()` 三条流
+  （各延迟 1 秒发起），并逐条发送首帧 `CONNECT tcp://127.0.0.1:<port>\r\n` 下发拨号
+  目标——与“协议行为”一节描述的服务端角色一致。
+- 拨号目标是同进程内监听 `127.0.0.1` 随机端口的 TCP 回显服务（`io.Copy(conn, conn)`），
+  启动时把目标地址打印到日志。
+- 流建立后，每秒向隧道写入 8 字节大端 Unix 毫秒时间戳；读侧收到回环数据后解析时间戳
+  并打印 RTT，可用来观察转发链路是否通畅及延迟水平。
+
+与 `yp_proxy_main.c` 的对应关系与差异：
+
+| | `yp_proxy_main.c`（客户端） | `server.go`（服务端） |
+| --- | --- | --- |
+| 角色 | 连接 WS，被动接受流，转发到 CONNECT 目标 | 主动发起流，下发 CONNECT，驱动数据往返 |
+| 目标 | CONNECT 行指定的任意 `host:port` | 固定为本进程内的回显监听（端口随机） |
+| 配置 | 位置参数 + `YP_WS_URL`/`YP_WS_HEADERS`/`YP_LOG_LEVEL` | 无参数，行为固定 |
+| 退出 | `SIGINT`/`SIGTERM` 优雅停止 | `Ctrl+C` 直接终止 |
+| 数据内容 | 透明转发 | 周期时间戳 + RTT 统计 |
+
+注意：`server.go` 是演示用途的最小实现（固定路径与端口、无鉴权、无 TLS），不是
+可配置的生产服务端；需要 `wss://` 或自定义目标时请按需扩展。构建它需要安装 Go，
+依赖已在 `examples/go.mod` 中声明（首次运行会联网拉取模块）。
 
 ## API 用法
 
@@ -148,7 +192,8 @@ YP_LIVE_WS_HEADERS="Authorization: Bearer x\r\n" \
 - 本库只做"被动接受流"，不主动 `SYN`，不实现优先级/RTT 采样之外的 Yamux 可选特性。
 - `FIN` 语义按需求实现为**关闭两侧**：收到 FIN 后把剩余数据冲入 TCP 并关闭连接，
   不做长时间半关闭等待。
-- 未内置 mock 服务端（按约定集成测试对接真实服务端）。
+- 未内置 mock 服务端：`examples/server.go` 仅作手动演示用，不是测试夹具；集成测试
+  按约定对接真实服务端（见“测试”一节的环境变量）。
 - 事件回调运行在 poll 线程内，回调中可调用 `yp_stop()`，但不要调用 `yp_destroy()`。
 - 在 `yp_start()` 之前调用 `yp_stop()` 会使随后的 `yp_run()` 立即返回 0，不建立连接。
 - 本库不修改 mongoose 的全局日志级别；仅当宿主仍使用默认级别（`MG_LL_DEBUG`）时，
