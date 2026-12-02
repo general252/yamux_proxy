@@ -1,0 +1,309 @@
+// Unit tests for the yproxy library. No external server is required; the
+// optional live test only runs when YP_LIVE_WS_URL is set.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "yp_internal.h"
+#include "yproxy.h"
+
+static int g_failed;
+static int g_checked;
+
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    g_checked++;                                                        \
+    if (!(cond)) {                                                      \
+      printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+      g_failed++;                                                       \
+    }                                                                   \
+  } while (0)
+
+#define CHECK_EQ_INT(a, b)                                              \
+  do {                                                                  \
+    long long va = (long long) (a), vb = (long long) (b);               \
+    g_checked++;                                                        \
+    if (va != vb) {                                                     \
+      printf("  FAIL %s:%d: %s (%lld) != %s (%lld)\n", __FILE__,        \
+             __LINE__, #a, va, #b, vb);                                 \
+      g_failed++;                                                       \
+    }                                                                   \
+  } while (0)
+
+// ---------------------------------------------------------------------------
+static void test_buffer(void) {
+  struct yp_buf b;
+  printf("test_buffer\n");
+  memset(&b, 0, sizeof(b));
+  CHECK(yp_buf_append(&b, "abc", 3));
+  CHECK_EQ_INT(b.len, 3);
+  CHECK(yp_buf_append(&b, "def", 3));
+  yp_buf_consume(&b, 2);
+  CHECK_EQ_INT(b.len, 4);
+  CHECK(memcmp(b.buf, "cdef", 4) == 0);
+  yp_buf_consume(&b, 100);
+  CHECK_EQ_INT(b.len, 0);
+  CHECK(yp_buf_append(&b, "", 0));
+  yp_buf_free(&b);
+  CHECK(b.buf == NULL);
+}
+
+// ---------------------------------------------------------------------------
+static void test_yamux_codec(void) {
+  uint8_t buf[64];
+  struct yp_ym_hdr h;
+  size_t frame_len = 0;
+  uint8_t payload[8];
+
+  printf("test_yamux_codec\n");
+  yp_ym_encode(buf, YP_YM_DATA, YP_YM_SYN | YP_YM_ACK, 3, 100);
+  CHECK(yp_ym_decode(buf, &h));
+  CHECK_EQ_INT(h.version, YP_YM_VERSION);
+  CHECK_EQ_INT(h.type, YP_YM_DATA);
+  CHECK_EQ_INT(h.flags, YP_YM_SYN | YP_YM_ACK);
+  CHECK_EQ_INT(h.stream_id, 3);
+  CHECK_EQ_INT(h.length, 100);
+
+  // Wire format is big endian; check two fields explicitly.
+  CHECK_EQ_INT(buf[4], 0);
+  CHECK_EQ_INT(buf[7], 3);
+
+  buf[0] = 1;  // unsupported version
+  CHECK(!yp_ym_decode(buf, &h));
+  buf[0] = YP_YM_VERSION;
+  buf[1] = 9;  // unknown type
+  CHECK(!yp_ym_decode(buf, &h));
+
+  // Partial header.
+  yp_ym_encode(buf, YP_YM_DATA, 0, 1, 4);
+  CHECK_EQ_INT(yp_ym_next_frame(buf, 5, 1024, &h, &frame_len), 0);
+  // Header only, payload missing.
+  CHECK_EQ_INT(yp_ym_next_frame(buf, 12, 1024, &h, &frame_len), 0);
+  // Complete frame.
+  memset(payload, 0xaa, sizeof(payload));
+  memcpy(buf + YP_YM_HDR_LEN, payload, 4);
+  CHECK_EQ_INT(yp_ym_next_frame(buf, 16, 1024, &h, &frame_len), 1);
+  CHECK_EQ_INT(frame_len, 16);
+  CHECK_EQ_INT(h.length, 4);
+
+  // Scalar frames only need the header.
+  yp_ym_encode(buf, YP_YM_WINDOW_UPDATE, YP_YM_ACK, 7, 4096);
+  CHECK_EQ_INT(yp_ym_next_frame(buf, 12, 1024, &h, &frame_len), 1);
+  CHECK_EQ_INT(h.length, 4096);
+
+  // Oversized payload is a protocol violation.
+  yp_ym_encode(buf, YP_YM_DATA, 0, 1, 4096);
+  CHECK_EQ_INT(yp_ym_next_frame(buf, 12, 1024, &h, &frame_len), -1);
+
+  // Window replenishment follows the "half of the window consumed" rule.
+  CHECK(!yp_ym_should_update_window(0, 262144));
+  CHECK(!yp_ym_should_update_window(1024, 262144));
+  CHECK(yp_ym_should_update_window(131072, 262144));
+  CHECK(yp_ym_should_update_window(2, 4));
+}
+
+// ---------------------------------------------------------------------------
+static void test_connect_parser(void) {
+  char host[128];
+  uint16_t port = 0;
+  size_t line_len = 0;
+  const char *line = "CONNECT tcp://192.168.6.66:9780\r\n";
+  char long_line[2100];
+
+  printf("test_connect_parser\n");
+  CHECK_EQ_INT(yp_parse_connect((const uint8_t *) line, strlen(line), 1024,
+                                host, sizeof(host), &port, &line_len),
+               1);
+  CHECK(strcmp(host, "192.168.6.66") == 0);
+  CHECK_EQ_INT(port, 9780);
+  CHECK_EQ_INT(line_len, strlen(line));
+
+  // Incomplete input must ask for more bytes.
+  CHECK_EQ_INT(yp_parse_connect((const uint8_t *) line, strlen(line) - 1, 1024,
+                                host, sizeof(host), &port, &line_len),
+               0);
+  CHECK_EQ_INT(yp_parse_connect((const uint8_t *) "CONN", 4, 1024, host,
+                                sizeof(host), &port, &line_len),
+               0);
+
+  // Wrong verb / scheme.
+  {
+    const char *bad = "GET / HTTP/1.1\r\n";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 -1);
+  }
+  {
+    const char *bad = "CONNECT udp://1.2.3.4:53\r\n";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 -1);
+  }
+  // Bad ports.
+  {
+    const char *cases[] = {"CONNECT tcp://h:0\r\n",    //
+                           "CONNECT tcp://h:65536\r\n",  //
+                           "CONNECT tcp://h:abc\r\n",    //
+                           "CONNECT tcp://h:\r\n"};
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      CHECK_EQ_INT(yp_parse_connect((const uint8_t *) cases[i],
+                                    strlen(cases[i]), 1024, host,
+                                    sizeof(host), &port, &line_len),
+                   -1);
+    }
+  }
+  // Empty / invalid host.
+  {
+    const char *bad = "CONNECT tcp://:80\r\n";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 -1);
+  }
+  {
+    const char *bad = "CONNECT tcp://a b:80\r\n";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 -1);
+  }
+  // Bare LF is not accepted.
+  {
+    const char *bad = "CONNECT tcp://1.2.3.4:80\n";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 -1);
+  }
+  // IPv6 literal.
+  {
+    const char *ok = "CONNECT tcp://[::1]:8080\r\n";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) ok, strlen(ok), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 1);
+    CHECK(strcmp(host, "[::1]") == 0);
+    CHECK_EQ_INT(port, 8080);
+  }
+  // Payload after the CRLF is reported through line_len only.
+  {
+    const char *ok = "CONNECT tcp://1.2.3.4:80\r\nHELLO";
+    CHECK_EQ_INT(yp_parse_connect((const uint8_t *) ok, strlen(ok), 1024,
+                                  host, sizeof(host), &port, &line_len),
+                 1);
+    CHECK_EQ_INT(line_len, 26);
+    CHECK(memcmp(ok + line_len, "HELLO", 5) == 0);
+  }
+  // Oversized line.
+  memset(long_line, 'a', sizeof(long_line));
+  memcpy(long_line, "CONNECT tcp://", 14);
+  long_line[sizeof(long_line) - 3] = '\r';
+  long_line[sizeof(long_line) - 2] = '\n';
+  long_line[sizeof(long_line) - 1] = '\0';
+  CHECK_EQ_INT(yp_parse_connect((const uint8_t *) long_line,
+                                strlen(long_line), 1024, host, sizeof(host),
+                                &port, &line_len),
+               -1);
+  // Host that does not fit the output buffer.
+  CHECK_EQ_INT(yp_parse_connect((const uint8_t *) line, strlen(line), 1024,
+                                host, 4, &port, &line_len),
+               -1);
+}
+
+// ---------------------------------------------------------------------------
+static void test_backoff(void) {
+  printf("test_backoff\n");
+  CHECK_EQ_INT(yp_backoff_next(0, 1000, 30000), 1000);
+  CHECK_EQ_INT(yp_backoff_next(1000, 1000, 30000), 2000);
+  CHECK_EQ_INT(yp_backoff_next(2000, 1000, 30000), 4000);
+  CHECK_EQ_INT(yp_backoff_next(20000, 1000, 30000), 30000);
+  CHECK_EQ_INT(yp_backoff_next(30000, 1000, 30000), 30000);
+  CHECK_EQ_INT(yp_backoff_next(5, 1000, 500), 1000);
+}
+
+// ---------------------------------------------------------------------------
+static void test_lifecycle_smoke(void) {
+  yp_config cfg;
+  yp_client *c;
+  int i;
+
+  printf("test_lifecycle_smoke\n");
+  yp_config_default(&cfg);
+  cfg.ws_url = "ws://127.0.0.1:1/tunnel";
+  cfg.reconnect_max_ms = 0;  // no retry loops during the test
+  c = yp_create(&cfg, NULL, NULL);
+  CHECK(c != NULL);
+  if (c == NULL) return;
+  CHECK_EQ_INT(yp_stream_count(c), 0);
+  CHECK(!yp_is_connected(c));
+  CHECK(yp_start(c) == 0);
+  for (i = 0; i < 5; i++) yp_poll(c, 10);
+  CHECK(!yp_is_connected(c));
+  yp_stop(c);
+  for (i = 0; i < 3; i++) yp_poll(c, 0);
+  yp_destroy(c);
+
+  // A missing ws_url must be rejected.
+  cfg.ws_url = NULL;
+  CHECK(yp_create(&cfg, NULL, NULL) == NULL);
+  cfg.ws_url = "";
+  CHECK(yp_create(&cfg, NULL, NULL) == NULL);
+}
+
+// ---------------------------------------------------------------------------
+// Optional end-to-end check against a real server.
+static int g_live_connected;
+
+static void live_on_event(yp_client *client, const yp_event *ev, void *ud) {
+  (void) client;
+  (void) ud;
+  if (ev->type == YP_EV_CONNECTED) {
+    g_live_connected = 1;
+    printf("  [live] connected\n");
+  } else if (ev->type == YP_EV_STREAM_OPEN) {
+    printf("  [live] stream %u -> %s\n", ev->stream_id,
+           ev->target != NULL ? ev->target : "?");
+  } else if (ev->type == YP_EV_ERROR) {
+    printf("  [live] error: %s\n", ev->message != NULL ? ev->message : "");
+  }
+}
+
+static void test_live(void) {
+  const char *url = getenv("YP_LIVE_WS_URL");
+  yp_config cfg;
+  yp_client *c;
+  uint64_t deadline;
+  int i;
+
+  printf("test_live\n");
+  if (url == NULL || url[0] == '\0') {
+    printf("  SKIP: set YP_LIVE_WS_URL to run the end-to-end test\n");
+    return;
+  }
+  yp_config_default(&cfg);
+  cfg.ws_url = url;
+  cfg.ws_headers = getenv("YP_LIVE_WS_HEADERS");
+  cfg.log_level = 3;
+  c = yp_create(&cfg, live_on_event, NULL);
+  CHECK(c != NULL);
+  if (c == NULL) return;
+  CHECK(yp_start(c) == 0);
+  deadline = mg_millis() + 5000;
+  for (i = 0; i < 100 && mg_millis() < deadline && !g_live_connected; i++) {
+    yp_poll(c, 50);
+  }
+  CHECK(g_live_connected == 1);
+  for (i = 0; i < 20; i++) yp_poll(c, 50);
+  yp_stop(c);
+  for (i = 0; i < 3; i++) yp_poll(c, 10);
+  yp_destroy(c);
+}
+
+int main(void) {
+  printf("yproxy unit tests\n");
+  test_buffer();
+  test_yamux_codec();
+  test_connect_parser();
+  test_backoff();
+  test_lifecycle_smoke();
+  test_live();
+  printf("\n%d checks, %d failure(s)\n", g_checked, g_failed);
+  return g_failed == 0 ? 0 : 1;
+}
