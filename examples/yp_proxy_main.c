@@ -1,7 +1,7 @@
-// Example: connect to the tunnel server and forward every accepted stream to
-// the TCP address announced in its CONNECT frame.
+// 示例：连接到隧道服务器，并把每个被接受的流转发到
+// 其 CONNECT 帧中声明的 TCP 地址。
 //
-// Usage:
+// 用法：
 //   yp_proxy [ws_url]
 //   YP_WS_URL=ws://host:port/path yp_proxy
 #include <signal.h>
@@ -78,7 +78,7 @@ int main(int argc, char *argv[]) {
   if (cfg.ws_url == NULL || cfg.ws_url[0] == '\0') {
     cfg.ws_url = "ws://127.0.0.1:8080/tunnel";
   }
-  cfg.ws_headers = getenv("YP_WS_HEADERS");  // e.g. "Authorization: Bearer x\r\n"
+  cfg.ws_headers = getenv("YP_WS_HEADERS");  // 例如 "Authorization: Bearer x\r\n"
   cfg.log_level = getenv("YP_LOG_LEVEL") != NULL ? atoi(getenv("YP_LOG_LEVEL"))
                                                  : 2;
 

@@ -1,5 +1,5 @@
-// Unit tests for the yproxy library. No external server is required; the
-// optional live test only runs when YP_LIVE_WS_URL is set.
+// yproxy 库的单元测试。不需要外部服务器；
+// 可选的实连测试仅在设置了 YP_LIVE_WS_URL 时运行。
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,38 +64,38 @@ static void test_yamux_codec(void) {
   CHECK_EQ_INT(h.stream_id, 3);
   CHECK_EQ_INT(h.length, 100);
 
-  // Wire format is big endian; check two fields explicitly.
+  // 线格式为大端序；此处显式校验两个字段。
   CHECK_EQ_INT(buf[4], 0);
   CHECK_EQ_INT(buf[7], 3);
 
-  buf[0] = 1;  // unsupported version
+  buf[0] = 1;  // 不支持的版本
   CHECK(!yp_ym_decode(buf, &h));
   buf[0] = YP_YM_VERSION;
-  buf[1] = 9;  // unknown type
+  buf[1] = 9;  // 未知类型
   CHECK(!yp_ym_decode(buf, &h));
 
-  // Partial header.
+  // 只有部分头部。
   yp_ym_encode(buf, YP_YM_DATA, 0, 1, 4);
   CHECK_EQ_INT(yp_ym_next_frame(buf, 5, 1024, &h, &frame_len), 0);
-  // Header only, payload missing.
+  // 只有头部，缺少负载。
   CHECK_EQ_INT(yp_ym_next_frame(buf, 12, 1024, &h, &frame_len), 0);
-  // Complete frame.
+  // 完整帧。
   memset(payload, 0xaa, sizeof(payload));
   memcpy(buf + YP_YM_HDR_LEN, payload, 4);
   CHECK_EQ_INT(yp_ym_next_frame(buf, 16, 1024, &h, &frame_len), 1);
   CHECK_EQ_INT(frame_len, 16);
   CHECK_EQ_INT(h.length, 4);
 
-  // Scalar frames only need the header.
+  // 标量帧只需要头部。
   yp_ym_encode(buf, YP_YM_WINDOW_UPDATE, YP_YM_ACK, 7, 4096);
   CHECK_EQ_INT(yp_ym_next_frame(buf, 12, 1024, &h, &frame_len), 1);
   CHECK_EQ_INT(h.length, 4096);
 
-  // Oversized payload is a protocol violation.
+  // 负载超限属于协议违规。
   yp_ym_encode(buf, YP_YM_DATA, 0, 1, 4096);
   CHECK_EQ_INT(yp_ym_next_frame(buf, 12, 1024, &h, &frame_len), -1);
 
-  // Window replenishment follows the "half of the window consumed" rule.
+  // 窗口补充遵循“窗口被消耗一半”的规则。
   CHECK(!yp_ym_should_update_window(0, 262144));
   CHECK(!yp_ym_should_update_window(1024, 262144));
   CHECK(yp_ym_should_update_window(131072, 262144));
@@ -118,7 +118,7 @@ static void test_connect_parser(void) {
   CHECK_EQ_INT(port, 9780);
   CHECK_EQ_INT(line_len, strlen(line));
 
-  // Incomplete input must ask for more bytes.
+  // 输入不完整时必须请求更多字节。
   CHECK_EQ_INT(yp_parse_connect((const uint8_t *) line, strlen(line) - 1, 1024,
                                 host, sizeof(host), &port, &line_len),
                0);
@@ -126,7 +126,7 @@ static void test_connect_parser(void) {
                                 sizeof(host), &port, &line_len),
                0);
 
-  // Wrong verb / scheme.
+  // 错误的动词 / 协议方案。
   {
     const char *bad = "GET / HTTP/1.1\r\n";
     CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
@@ -139,7 +139,7 @@ static void test_connect_parser(void) {
                                   host, sizeof(host), &port, &line_len),
                  -1);
   }
-  // Bad ports.
+  // 非法端口。
   {
     const char *cases[] = {"CONNECT tcp://h:0\r\n",    //
                            "CONNECT tcp://h:65536\r\n",  //
@@ -153,7 +153,7 @@ static void test_connect_parser(void) {
                    -1);
     }
   }
-  // Empty / invalid host.
+  // 空主机名 / 非法主机名。
   {
     const char *bad = "CONNECT tcp://:80\r\n";
     CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
@@ -166,14 +166,14 @@ static void test_connect_parser(void) {
                                   host, sizeof(host), &port, &line_len),
                  -1);
   }
-  // Bare LF is not accepted.
+  // 不接受单独的 LF。
   {
     const char *bad = "CONNECT tcp://1.2.3.4:80\n";
     CHECK_EQ_INT(yp_parse_connect((const uint8_t *) bad, strlen(bad), 1024,
                                   host, sizeof(host), &port, &line_len),
                  -1);
   }
-  // IPv6 literal.
+  // IPv6 字面量。
   {
     const char *ok = "CONNECT tcp://[::1]:8080\r\n";
     CHECK_EQ_INT(yp_parse_connect((const uint8_t *) ok, strlen(ok), 1024,
@@ -182,7 +182,7 @@ static void test_connect_parser(void) {
     CHECK(strcmp(host, "[::1]") == 0);
     CHECK_EQ_INT(port, 8080);
   }
-  // Payload after the CRLF is reported through line_len only.
+  // CRLF 之后的负载仅通过 line_len 体现。
   {
     const char *ok = "CONNECT tcp://1.2.3.4:80\r\nHELLO";
     CHECK_EQ_INT(yp_parse_connect((const uint8_t *) ok, strlen(ok), 1024,
@@ -191,7 +191,7 @@ static void test_connect_parser(void) {
     CHECK_EQ_INT(line_len, 26);
     CHECK(memcmp(ok + line_len, "HELLO", 5) == 0);
   }
-  // Oversized line.
+  // 超长行。
   memset(long_line, 'a', sizeof(long_line));
   memcpy(long_line, "CONNECT tcp://", 14);
   long_line[sizeof(long_line) - 3] = '\r';
@@ -201,7 +201,7 @@ static void test_connect_parser(void) {
                                 strlen(long_line), 1024, host, sizeof(host),
                                 &port, &line_len),
                -1);
-  // Host that does not fit the output buffer.
+  // 主机名放不进输出缓冲区。
   CHECK_EQ_INT(yp_parse_connect((const uint8_t *) line, strlen(line), 1024,
                                 host, 4, &port, &line_len),
                -1);
@@ -227,7 +227,7 @@ static void test_lifecycle_smoke(void) {
   printf("test_lifecycle_smoke\n");
   yp_config_default(&cfg);
   cfg.ws_url = "ws://127.0.0.1:1/tunnel";
-  cfg.reconnect_max_ms = 0;  // no retry loops during the test
+  cfg.reconnect_max_ms = 0;  // 测试期间不进行重试循环
   c = yp_create(&cfg, NULL, NULL);
   CHECK(c != NULL);
   if (c == NULL) return;
@@ -240,7 +240,7 @@ static void test_lifecycle_smoke(void) {
   for (i = 0; i < 3; i++) yp_poll(c, 0);
   yp_destroy(c);
 
-  // A missing ws_url must be rejected.
+  // 缺少 ws_url 时必须被拒绝。
   cfg.ws_url = NULL;
   CHECK(yp_create(&cfg, NULL, NULL) == NULL);
   cfg.ws_url = "";
@@ -248,7 +248,7 @@ static void test_lifecycle_smoke(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional end-to-end check against a real server.
+// 可选的、针对真实服务器的端到端检查。
 static int g_live_connected;
 
 static void live_on_event(yp_client *client, const yp_event *ev, void *ud) {

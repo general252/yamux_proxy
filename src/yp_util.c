@@ -5,7 +5,7 @@
 #include <stdlib.h>
 
 // ---------------------------------------------------------------------------
-// Byte buffer
+// 字节缓冲区
 // ---------------------------------------------------------------------------
 void yp_buf_free(struct yp_buf *b) {
   if (b == NULL) return;
@@ -20,7 +20,7 @@ bool yp_buf_reserve(struct yp_buf *b, size_t extra) {
   uint8_t *p;
   if (b == NULL) return false;
   need = b->len + extra;
-  if (need < b->len) return false;  // overflow
+  if (need < b->len) return false;  // 溢出
   if (need <= b->cap) return true;
   cap = b->cap == 0 ? 256 : b->cap;
   while (cap < need) {
@@ -55,7 +55,7 @@ void yp_buf_consume(struct yp_buf *b, size_t n) {
 }
 
 // ---------------------------------------------------------------------------
-// Yamux framing
+// Yamux 分帧
 // ---------------------------------------------------------------------------
 static void put_u16(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t) (v >> 8);
@@ -106,8 +106,8 @@ int yp_ym_next_frame(const uint8_t *buf, size_t len, size_t max_payload,
   if (buf == NULL || hdr == NULL || frame_len == NULL) return -1;
   if (len < YP_YM_HDR_LEN) return 0;
   if (!yp_ym_decode(buf, &h)) return -1;
-  // Only DATA frames carry a payload; every other type uses `length` as a
-  // scalar value (window delta, ping value, go-away code).
+  // 只有 DATA 帧携带负载；其他所有类型都把 `length` 当作
+  // 标量值使用（窗口增量、ping 值、go-away 码）。
   if (h.type == YP_YM_DATA) {
     if (h.length > max_payload) return -1;
     total = YP_YM_HDR_LEN + (size_t) h.length;
@@ -126,7 +126,7 @@ bool yp_ym_should_update_window(uint32_t consumed, uint32_t window) {
 }
 
 // ---------------------------------------------------------------------------
-// CONNECT line parsing
+// CONNECT 行解析
 // ---------------------------------------------------------------------------
 static bool host_char_ok(uint8_t ch) {
   if (ch >= 'a' && ch <= 'z') return true;
@@ -138,7 +138,7 @@ static bool host_char_ok(uint8_t ch) {
 static bool host_valid(const uint8_t *h, size_t n) {
   size_t i;
   if (n == 0) return false;
-  if (h[0] == '[') {  // bracketed IPv6 literal
+  if (h[0] == '[') {  // 带方括号的 IPv6 字面量
     if (n < 3 || h[n - 1] != ']') return false;
     for (i = 1; i + 1 < n; i++) {
       uint8_t ch = h[i];
@@ -168,23 +168,23 @@ int yp_parse_connect(const uint8_t *buf, size_t len, size_t max_line,
     return memcmp(buf, prefix, len) == 0 ? 0 : -1;
   }
   if (memcmp(buf, prefix, plen) != 0) return -1;
-  if (len > max_line + 2) return -1;  // could never form a valid line
+  if (len > max_line + 2) return -1;  // 永远无法构成合法的行
 
   for (i = plen; i < len; i++) {
     if (buf[i] == '\r') {
-      if (i + 1 >= len) return 0;  // maybe the LF is still in flight
+      if (i + 1 >= len) return 0;  // LF 可能仍在传输途中
       if (buf[i + 1] != '\n') return -1;
       eol = i;
       break;
     }
-    if (buf[i] == '\n') return -1;  // bare LF is not valid
+    if (buf[i] == '\n') return -1;  // 单独的 LF 不合法
   }
-  if (eol == 0) return 0;  // need more bytes
+  if (eol == 0) return 0;  // 需要更多字节
   if (eol + 2 > max_line + 2) return -1;
   if (eol <= plen) return -1;
 
-  // The port separator is the last ':' of the line; this also works for
-  // bracketed IPv6 literals such as [::1]:80.
+  // 端口分隔符是该行最后一个 ':'；这同样适用于
+  // 诸如 [::1]:80 这样带方括号的 IPv6 字面量。
   for (i = eol; i > plen; i--) {
     if (buf[i - 1] == ':') {
       colon = i - 1;
@@ -212,7 +212,7 @@ int yp_parse_connect(const uint8_t *buf, size_t len, size_t max_line,
 }
 
 // ---------------------------------------------------------------------------
-// Backoff
+// 退避
 // ---------------------------------------------------------------------------
 uint64_t yp_backoff_next(uint64_t cur, uint64_t min_ms, uint64_t max_ms) {
   uint64_t next;
@@ -225,7 +225,7 @@ uint64_t yp_backoff_next(uint64_t cur, uint64_t min_ms, uint64_t max_ms) {
 }
 
 // ---------------------------------------------------------------------------
-// Logging
+// 日志
 // ---------------------------------------------------------------------------
 void yp_logf(const yp_client *client, int level, const char *fmt, ...) {
   va_list ap;

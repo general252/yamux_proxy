@@ -1,4 +1,4 @@
-// Internal declarations shared by the yproxy implementation and its tests.
+// yproxy 实现及其测试共用的内部声明。
 #ifndef YP_INTERNAL_H
 #define YP_INTERNAL_H
 
@@ -12,7 +12,7 @@
 #include "yproxy.h"
 
 // ---------------------------------------------------------------------------
-// Growable byte buffer used for stream reassembly and pacing.
+// 用于流重组与限速的可增长字节缓冲区。
 // ---------------------------------------------------------------------------
 struct yp_buf {
   uint8_t *buf;
@@ -26,12 +26,12 @@ bool yp_buf_append(struct yp_buf *b, const void *data, size_t len);
 void yp_buf_consume(struct yp_buf *b, size_t n);
 
 // ---------------------------------------------------------------------------
-// Yamux framing (protocol version 0)
+// Yamux 分帧（协议版本 0）
 // ---------------------------------------------------------------------------
 #define YP_YM_HDR_LEN 12
 #define YP_YM_VERSION 0
 #define YP_YM_INIT_WINDOW (256u * 1024u)
-#define YP_YM_IO_SIZE 16384u  // max payload pushed into a single DATA frame
+#define YP_YM_IO_SIZE 16384u  // 压入单个 DATA 帧的最大负载长度
 
 enum yp_ym_type {
   YP_YM_DATA = 0,
@@ -65,35 +65,35 @@ void yp_ym_encode(uint8_t out[YP_YM_HDR_LEN], uint8_t type, uint16_t flags,
                   uint32_t stream_id, uint32_t length);
 bool yp_ym_decode(const uint8_t in[YP_YM_HDR_LEN], struct yp_ym_hdr *hdr);
 
-// Returns 1 when a full frame is buffered (*frame_len = header + payload),
-// 0 when more bytes are needed, -1 on a protocol violation.
+// 缓冲区中已有一个完整帧（*frame_len = 头部 + 负载）时返回 1，
+// 需要更多字节时返回 0，协议违规时返回 -1。
 int yp_ym_next_frame(const uint8_t *buf, size_t len, size_t max_payload,
                      struct yp_ym_hdr *hdr, size_t *frame_len);
 
-// Mirror of hashicorp/yamux: a receiver only replenishes the window once at
-// least half of it has been consumed, to keep WINDOW_UPDATE traffic low.
+// 与 hashicorp/yamux 保持一致：接收方只有在窗口至少被消耗一半时才补充窗口，
+// 以降低 WINDOW_UPDATE 流量。
 bool yp_ym_should_update_window(uint32_t consumed, uint32_t window);
 
 // ---------------------------------------------------------------------------
-// CONNECT line parsing: "CONNECT tcp://host:port\r\n"
+// CONNECT 行解析："CONNECT tcp://host:port\r\n"
 // ---------------------------------------------------------------------------
-// Returns 1 on a complete and valid line (host/port filled, *line_len set),
-// 0 when more bytes are required, -1 when the line is invalid.
+// 行完整且合法时返回 1（已填充 host/port 并设置 *line_len），
+// 需要更多字节时返回 0，行非法时返回 -1。
 int yp_parse_connect(const uint8_t *buf, size_t len, size_t max_line,
                      char *host, size_t host_cap, uint16_t *port,
                      size_t *line_len);
 
-// Exponential backoff helper: doubles cur, clamps into [min_ms, max_ms].
+// 指数退避辅助函数：将 cur 翻倍，并限制在 [min_ms, max_ms] 区间内。
 uint64_t yp_backoff_next(uint64_t cur, uint64_t min_ms, uint64_t max_ms);
 
 // ---------------------------------------------------------------------------
-// Client state
+// 客户端状态
 // ---------------------------------------------------------------------------
 enum yp_stream_state {
-  YP_ST_WAIT_CONNECT = 0,  // waiting for the CONNECT line
-  YP_ST_TCP_CONNECTING,    // CONNECT accepted, dialing the target
-  YP_ST_PROXYING,          // relaying bytes
-  YP_ST_CLOSING            // teardown in progress
+  YP_ST_WAIT_CONNECT = 0,  // 等待 CONNECT 行
+  YP_ST_TCP_CONNECTING,    // CONNECT 已接受，正在拨号目标
+  YP_ST_PROXYING,          // 正在转发字节
+  YP_ST_CLOSING            // 正在拆除
 };
 
 struct yp_stream {
@@ -102,12 +102,12 @@ struct yp_stream {
   uint32_t id;
   struct mg_connection *tcp;
   enum yp_stream_state state;
-  struct yp_buf head;   // CONNECT line accumulator
-  struct yp_buf to_tcp; // WS -> TCP bytes waiting for socket writability
-  struct yp_buf to_ws;  // TCP -> WS bytes waiting for the peer window
-  uint32_t recv_window;   // bytes the peer may still send on this stream
-  uint32_t consumed;      // bytes handed to TCP but not yet acknowledged
-  uint32_t send_window;   // bytes we may still send to the peer
+  struct yp_buf head;   // CONNECT 行累积缓冲区
+  struct yp_buf to_tcp; // WS -> TCP 待发送字节，等待 socket 可写
+  struct yp_buf to_ws;  // TCP -> WS 待发送字节，等待对端窗口
+  uint32_t recv_window;   // 对端在此流上仍可发送的字节数
+  uint32_t consumed;      // 已交给 TCP 但尚未确认的字节数
+  uint32_t send_window;   // 我们仍可发送给对端的字节数
   uint64_t connect_deadline_ms;
   char target[192];
 };
@@ -125,7 +125,7 @@ struct yp_client {
   yp_event_fn on_event;
   void *userdata;
 
-  struct yp_buf rx;  // Yamux byte stream reassembled from WS messages
+  struct yp_buf rx;  // 从 WS 消息重组出的 Yamux 字节流
   char err[256];
   yp_stats stats;
 

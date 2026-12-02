@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define YP_TCP_HIGH_WATER (256u * 1024u)  // stop feeding mongoose above this
+#define YP_TCP_HIGH_WATER (256u * 1024u)  // 超过该水位后停止向 mongoose 喂数据
 
 static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
                            const char *message);
@@ -15,7 +15,7 @@ static void client_connect(yp_client *c);
 static void client_tick(yp_client *c);
 
 // ---------------------------------------------------------------------------
-// Small helpers
+// 小型辅助函数
 // ---------------------------------------------------------------------------
 static char *yp_strdup(const char *s) {
   size_t n;
@@ -48,7 +48,7 @@ static void err_set(yp_client *c, const char *message) {
   snprintf(c->err, sizeof(c->err), "%s", message);
 }
 
-// Sends exactly one Yamux frame inside one binary WebSocket message.
+// 在一条二进制 WebSocket 消息中发送恰好一个 Yamux 帧。
 static bool ws_send_frame(yp_client *c, uint8_t type, uint16_t flags,
                           uint32_t stream_id, const void *payload,
                           uint32_t len) {
@@ -74,7 +74,7 @@ static bool ws_send_frame(yp_client *c, uint8_t type, uint16_t flags,
 }
 
 // ---------------------------------------------------------------------------
-// Stream table
+// 流表
 // ---------------------------------------------------------------------------
 static struct yp_stream *stream_find(yp_client *c, uint32_t id) {
   struct yp_stream *s;
@@ -126,7 +126,7 @@ static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
   tcp = s->tcp;
   s->tcp = NULL;
   if (tcp != NULL) {
-    tcp->fn_data = NULL;  // avoid re-entering with a dangling stream
+    tcp->fn_data = NULL;  // 避免用已释放的流重入回调
     mg_close_conn(tcp);
   }
   yp_logf(c, 2, "stream %u closed (code=%d%s%s)", s->id, code,
@@ -138,7 +138,7 @@ static void stream_destroy(yp_client *c, struct yp_stream *s, int code,
   free(s);
 }
 
-// Rejects a stream: tells the peer with RST, then frees local state.
+// 拒绝一个流：先用 RST 通知对端，然后释放本地状态。
 static void stream_fail(yp_client *c, struct yp_stream *s, int code,
                         const char *message) {
   ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, s->id, NULL, 0);
@@ -146,7 +146,7 @@ static void stream_fail(yp_client *c, struct yp_stream *s, int code,
 }
 
 // ---------------------------------------------------------------------------
-// WS -> TCP direction
+// WS -> TCP 方向
 // ---------------------------------------------------------------------------
 static void flush_to_tcp(struct yp_stream *s) {
   yp_client *c = s->client;
@@ -170,7 +170,7 @@ static void flush_to_tcp(struct yp_stream *s) {
 }
 
 // ---------------------------------------------------------------------------
-// TCP -> WS direction
+// TCP -> WS 方向
 // ---------------------------------------------------------------------------
 static void pump_tcp_to_ws(struct yp_stream *s, bool final) {
   yp_client *c = s->client;
@@ -200,14 +200,14 @@ static void pump_tcp_to_ws(struct yp_stream *s, bool final) {
 }
 
 // ---------------------------------------------------------------------------
-// Target TCP connection
+// 目标 TCP 连接
 // ---------------------------------------------------------------------------
 static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data) {
   struct yp_stream *s = (struct yp_stream *) conn->fn_data;
   yp_client *c;
   char msg[160];
 
-  if (s == NULL) return;  // stream already torn down
+  if (s == NULL) return;  // 该流已被拆除
   c = s->client;
 
   switch (ev) {
@@ -249,7 +249,7 @@ static void tcp_event_handler(struct mg_connection *conn, int ev, void *ev_data)
         pump_tcp_to_ws(s, true);
         ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_FIN, s->id, NULL, 0);
       }
-      // The connection is already gone: never call mg_close_conn() on it.
+      // 该连接已经消失：绝不要对其调用 mg_close_conn()。
       s->tcp = NULL;
       conn->fn_data = NULL;
       if (failed) {
@@ -287,9 +287,9 @@ static void stream_dial(struct yp_stream *s, const char *host, uint16_t port) {
 }
 
 // ---------------------------------------------------------------------------
-// CONNECT line handling
+// CONNECT 行处理
 // ---------------------------------------------------------------------------
-// Returns true when the CONNECT line was accepted (stream keeps living).
+// CONNECT 行被接受时返回 true（该流继续存活）。
 static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
   char host[128];
   uint16_t port = 0;
@@ -311,9 +311,9 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
     stream_fail(c, s, YP_CLOSE_BAD_CONNECT, "invalid CONNECT frame");
     return false;
   }
-  // Anything after the line belongs to the tunnel payload already.
+  // 该行之后的内容已经属于隧道负载。
   yp_buf_consume(&s->head, line_len);
-  s->consumed += (uint32_t) line_len;  // the CONNECT line itself is consumed
+  s->consumed += (uint32_t) line_len;  // CONNECT 行本身也计入已消耗
   if (s->head.len > 0) {
     if (!yp_buf_append(&s->to_tcp, s->head.buf, s->head.len)) {
       stream_fail(c, s, YP_CLOSE_OVERFLOW, "out of memory");
@@ -328,10 +328,10 @@ static bool handle_connect_line(yp_client *c, struct yp_stream *s) {
 }
 
 // ---------------------------------------------------------------------------
-// Yamux frame handling
+// Yamux 帧处理
 // ---------------------------------------------------------------------------
-// Acknowledges a peer initiated stream and, when configured with a larger
-// window, announces the extra credit in the same frame.
+// 确认由对端发起的流，并在配置了更大窗口时，
+// 在同一帧中通告额外的窗口额度。
 static bool stream_accept(yp_client *c, struct yp_stream *s) {
   uint32_t extra = 0;
   if (c->cfg.stream_window > YP_YM_INIT_WINDOW) {
@@ -350,7 +350,7 @@ static void handle_data_frame(yp_client *c, const struct yp_ym_hdr *h,
   }
   if (s == NULL) {
     if ((h->flags & YP_YM_SYN) == 0) {
-      // Late frame for a stream we already dropped.
+      // 针对已被我们丢弃的流迟到的帧。
       ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, h->stream_id, NULL, 0);
       return;
     }
@@ -359,7 +359,7 @@ static void handle_data_frame(yp_client *c, const struct yp_ym_hdr *h,
       ws_send_frame(c, YP_YM_WINDOW_UPDATE, YP_YM_RST, h->stream_id, NULL, 0);
       return;
     }
-    // Acknowledge the stream. The extra window (if any) is announced here.
+    // 确认该流。额外的窗口（若有）也在此处通告。
     if (!stream_accept(c, s)) return;
   } else if ((h->flags & YP_YM_SYN) != 0) {
     session_fail(c, "duplicate SYN on existing stream");
@@ -397,7 +397,7 @@ static void handle_data_frame(yp_client *c, const struct yp_ym_hdr *h,
     flush_to_tcp(s);
     if (tcp != NULL) {
       s->state = YP_ST_CLOSING;
-      tcp->is_draining = 1;  // flush and close, MG_EV_CLOSE frees the stream
+      tcp->is_draining = 1;  // 冲刷后关闭，由 MG_EV_CLOSE 释放该流
     } else {
       stream_destroy(c, s, YP_CLOSE_NORMAL, "peer closed");
     }
@@ -408,7 +408,7 @@ static void handle_window_frame(yp_client *c, const struct yp_ym_hdr *h) {
   struct yp_stream *s = stream_find(c, h->stream_id);
 
   if (s == NULL) {
-    // The peer may also open a stream with a WINDOW_UPDATE carrying SYN.
+    // 对端也可能用携带 SYN 的 WINDOW_UPDATE 来打开流。
     if ((h->flags & YP_YM_SYN) == 0 || h->stream_id == 0) return;
     s = stream_new(c, h->stream_id);
     if (s == NULL) {
@@ -502,7 +502,7 @@ static void ws_feed(yp_client *c, const uint8_t *data, size_t len) {
 }
 
 // ---------------------------------------------------------------------------
-// Session lifecycle
+// 会话生命周期
 // ---------------------------------------------------------------------------
 static void close_all_streams(yp_client *c, int code, const char *reason) {
   while (c->streams != NULL) {
@@ -709,7 +709,7 @@ static void client_tick(yp_client *c) {
 }
 
 // ---------------------------------------------------------------------------
-// Public API
+// 公共 API
 // ---------------------------------------------------------------------------
 void yp_config_default(yp_config *cfg) {
   if (cfg == NULL) return;
@@ -751,7 +751,7 @@ yp_client *yp_create(const yp_config *cfg, yp_event_fn fn, void *userdata) {
     return NULL;
   }
 
-  // Clamp values that would break the protocol or the bookkeeping.
+  // 对会破坏协议或内部记账的取值进行钳制。
   if (c->cfg.max_connect_line == 0) c->cfg.max_connect_line = 1024;
   if (c->cfg.max_frame_payload == 0) c->cfg.max_frame_payload = 1024 * 1024;
   if (c->cfg.max_stream_buffer == 0) c->cfg.max_stream_buffer = 4 * 1024 * 1024;
