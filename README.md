@@ -115,6 +115,7 @@ int main(void) {
 | `max_streams` | 256 | 并发流上限，超出回 `RST` |
 | `max_connect_line` | 1024 | 首帧 CONNECT 行最大长度 |
 | `max_stream_buffer` | 4 MiB | 单流单方向积压上限，超出断开该流 |
+| `max_ws_message` | 4 MiB | 单条 WebSocket 消息上限，超出判定会话失败 |
 | `ws_ping_interval_ms` | 15000 | WS Ping 周期，0 关闭 |
 | `yamux_ping_interval_ms` | 20000 | Yamux PING 周期，0 关闭 |
 | `idle_timeout_ms` | 60000 | 无入向流量判定断线，0 关闭 |
@@ -130,7 +131,8 @@ int main(void) {
 
 覆盖内容：Yamux 帧编解码与分片重组、窗口补充阈值、`CONNECT` 行解析（合法/分段/
 错动词/错端口/裸 LF/IPv6/超长/host 溢出/行后载荷）、退避算法、
-缓冲区边界、无服务端时的启动/停止/销毁资源安全。
+缓冲区边界、无服务端时的启动/停止/销毁资源安全，以及针对已修复缺陷的回归用例
+（未拨号流收到 FIN 的释放路径、会话失败后停止解析、WS 消息上限、启动前停止）。
 
 针对真实服务端的端到端测试默认跳过，设置环境变量后启用（会实际建立 WS 连接并等待
 `CONNECTED` 事件，随后观察 5 秒内的流转发）：
@@ -148,3 +150,6 @@ YP_LIVE_WS_HEADERS="Authorization: Bearer x\r\n" \
   不做长时间半关闭等待。
 - 未内置 mock 服务端（按约定集成测试对接真实服务端）。
 - 事件回调运行在 poll 线程内，回调中可调用 `yp_stop()`，但不要调用 `yp_destroy()`。
+- 在 `yp_start()` 之前调用 `yp_stop()` 会使随后的 `yp_run()` 立即返回 0，不建立连接。
+- 本库不修改 mongoose 的全局日志级别；仅当宿主仍使用默认级别（`MG_LL_DEBUG`）时，
+  才按 `log_level` 收敛为 ERROR/DEBUG。
