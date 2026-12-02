@@ -62,7 +62,14 @@ static bool ws_send_frame(yp_client *c, uint8_t type, uint16_t flags,
   if (total == 0) return false;
   {
     size_t sent = mg_ws_send(c->ws, frame, total, WEBSOCKET_OP_BINARY);
-    if (sent != total) {
+    // mg_ws_send 的返回值是整个 WebSocket 帧的长度（含 2~14 字节头部以及
+    // 客户端方向额外的 4 字节掩码），并不是负载长度：成功时返回
+    // header_len + total（必然大于 total），失败（send 缓冲分配失败）时
+    // 返回 0（头部未写入）或仅头部字节数（负载未写入）。失败时的返回值
+    // 总是不超过 total（头部至多 14 字节，而 yamux 帧至少 8 字节且头部
+    // 随负载增长），因此不能用 sent != total 判断，否则每次成功发送都会
+    // 被误判为失败并直接断开会话。
+    if (sent <= total) {
       // mg_ws_send 在内存不足时可能只写入部分字节；残留的半帧会破坏
       // 后续帧边界，因此直接判定该连接不可继续使用。
       yp_logf(c, 0, "websocket send failed (stream %u, %u/%u bytes)",
